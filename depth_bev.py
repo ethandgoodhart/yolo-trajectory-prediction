@@ -302,6 +302,7 @@ class PredDetection:
     depth_m: float = 0.0
     forward_m: float = 0.0
     left_m: float = 0.0
+    track_id: int = -1
 
 
 def median_depth_in_box(depth_m: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> float:

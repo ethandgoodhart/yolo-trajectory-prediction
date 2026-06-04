@@ -24,15 +24,24 @@ from ultralytics import YOLO
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from depth_bev import PredDetection, infer_yolo_detections
+from depth_bev import PredDetection
 
 # ── Classes of interest ──────────────────────────────────────────────────────
 BATTING_CLASSES = {0, 32, 34, 35}  # person, sports ball, baseball bat, glove
 CLASS_COLORS: dict[int, tuple[int, int, int]] = {
-    0:  (60,  60,  255),   # person   — red
-    32: (0,   220, 255),   # ball     — yellow
-    34: (50,  200,  50),   # bat      — green
-    35: (255, 140,  50),   # glove    — orange
+    0:  (60,  60,  255),   # person     — red
+    1:  (0,   165, 255),   # bicycle    — orange
+    2:  (50,  150, 255),   # car        — light orange
+    3:  (0,   255, 255),   # motorcycle — yellow
+    5:  (200, 100, 255),   # bus        — pink
+    7:  (50,  220,  50),   # truck      — green
+    9:  (250, 170,  30),   # traffic light — blue-ish
+    11: (50,   50, 255),   # stop sign  — red
+    15: (180, 105, 255),   # cat        — salmon
+    16: (147, 20,  255),   # dog        — magenta
+    32: (0,   220, 255),   # ball       — yellow
+    34: (50,  200,  50),   # bat        — green
+    35: (255, 140,  50),   # glove      — orange
 }
 
 # Real-world sizes used for monocular distance estimation (meters)
@@ -47,30 +56,26 @@ REAL_SIZE_M: dict[int, float] = {
 USE_HEIGHT_FOR = {0, 34}  # person, bat: measure bbox height
 
 # ── Tracking config ──────────────────────────────────────────────────────────
-TRAIL_LEN    = 40   # max past positions kept per track
-PRED_FRAMES  = 50   # frames to extrapolate forward
-MIN_FIT_PTS  = 14   # minimum history points before attempting a trajectory fit
-MATCH_DIST   = 90   # px — max center distance to match detection to track
-MAX_MISSED   = 10   # frames a track can go unmatched before deletion
-
-# Trajectory confidence gates — both must pass before the prediction is drawn.
-# RMSE of the parabolic fit must be below this fraction of total displacement.
-FIT_RMSE_RATIO  = 0.20   # fit residuals ≤ 20 % of total displacement
-MIN_MOTION_PX   = 40     # object must have moved at least this many pixels
+TRAIL_LEN    = 60   # max past positions kept per track
+PRED_FRAMES  = 30   # frames to extrapolate forward
+MIN_FIT_PTS  = 6    # minimum history points before attempting Kalman prediction
+MIN_MOTION_PX = 20  # object must have moved at least this many pixels
+ACCEL_DAMPING = 0.08 # dampen acceleration to prevent wild curvature
 
 
 class Track:
-    _next_id = 0
+    """Wraps a YOLO/BoT-SORT tracked object with position history and Kalman-based prediction."""
 
-    def __init__(self, det: PredDetection) -> None:
-        self.id = Track._next_id
-        Track._next_id += 1
+    def __init__(self, track_id: int, det: PredDetection) -> None:
+        self.id = track_id
         self.cls_id  = det.cls_id
         self.name    = det.name
         self.history: collections.deque[tuple[float, float]] = collections.deque(maxlen=TRAIL_LEN)
         self.dists:   collections.deque[float]               = collections.deque(maxlen=TRAIL_LEN)
         self.missed  = 0
         self.last    = det
+        self.kalman_vx = 0.0
+        self.kalman_vy = 0.0
         self._absorb(det)
 
     def _absorb(self, det: PredDetection) -> None:
@@ -82,8 +87,10 @@ class Track:
         self.last   = det
         self.missed = 0
 
-    def update(self, det: PredDetection) -> None:
+    def update(self, det: PredDetection, vx: float = 0.0, vy: float = 0.0) -> None:
         self._absorb(det)
+        self.kalman_vx = vx
+        self.kalman_vy = vy
 
     def mark_missed(self) -> None:
         self.missed += 1
@@ -99,81 +106,86 @@ class Track:
         return float(np.median(list(self.dists)[-6:]))
 
     def predict_trajectory(self, n_frames: int) -> list[tuple[int, int]]:
-        """Parabolic fit through track history, gated on fit quality.
-
-        Returns [] if there isn't enough history or the fit residuals are too
-        large relative to how far the object has actually moved — this prevents
-        wild, jittery predictions on early/noisy tracks.
-        """
+        """Kalman-informed trajectory prediction with smoothed velocity."""
         pts = list(self.history)
-        n   = len(pts)
+        n = len(pts)
         if n < MIN_FIT_PTS:
             return []
 
         xs = np.array([p[0] for p in pts], dtype=np.float64)
         ys = np.array([p[1] for p in pts], dtype=np.float64)
-        t  = np.arange(n, dtype=np.float64)
 
-        # Object must have moved enough to establish a direction.
         displacement = math.hypot(xs[-1] - xs[0], ys[-1] - ys[0])
         if displacement < MIN_MOTION_PX:
             return []
 
-        # Fit degree-2 polynomial (parabola captures gravity).
-        px = np.polyfit(t, xs, 2)
-        py = np.polyfit(t, ys, 2)
+        cx, cy = pts[-1]
 
-        # Reject if the fit explains the data poorly.
-        rmse = math.sqrt(
-            float(np.mean((xs - np.polyval(px, t)) ** 2 +
-                          (ys - np.polyval(py, t)) ** 2))
-        )
-        if rmse > FIT_RMSE_RATIO * displacement:
-            return []
+        # Empirical velocity from recent positions (weighted toward recent)
+        window = min(n, 12)
+        emp_vx = (xs[-1] - xs[-window]) / window
+        emp_vy = (ys[-1] - ys[-window]) / window
 
-        tf = np.arange(n, n + n_frames, dtype=np.float64)
-        fx = np.polyval(px, tf)
-        fy = np.polyval(py, tf)
-        return [(int(x), int(y)) for x, y in zip(fx, fy)]
+        # Blend Kalman velocity (responsive) with empirical (stable)
+        kvx, kvy = self.kalman_vx, self.kalman_vy
+        kalman_speed = math.hypot(kvx, kvy)
+        emp_speed = math.hypot(emp_vx, emp_vy)
+
+        if kalman_speed > 0.1 and emp_speed > 0.1:
+            vx = 0.6 * kvx + 0.4 * emp_vx
+            vy = 0.6 * kvy + 0.4 * emp_vy
+        elif kalman_speed > 0.1:
+            vx, vy = kvx, kvy
+        else:
+            vx, vy = emp_vx, emp_vy
+
+        # Dampened acceleration from recent history
+        ax, ay = 0.0, 0.0
+        if n >= 10:
+            recent = min(n, 20)
+            t = np.arange(recent, dtype=np.float64)
+            px = np.polyfit(t, xs[-recent:], 2)
+            py = np.polyfit(t, ys[-recent:], 2)
+            ax = 2.0 * px[0] * ACCEL_DAMPING
+            ay = 2.0 * py[0] * ACCEL_DAMPING
+
+        future = []
+        for i in range(1, n_frames + 1):
+            fx = cx + vx * i + 0.5 * ax * i * i
+            fy = cy + vy * i + 0.5 * ay * i * i
+            future.append((int(fx), int(fy)))
+        return future
 
 
 class Tracker:
+    """Bridges Ultralytics built-in BoT-SORT/ByteTrack with our Track objects."""
+
     def __init__(self) -> None:
-        self.tracks: list[Track] = []
+        self.tracks: dict[int, Track] = {}
 
-    def update(self, dets: list[PredDetection]) -> list[Track]:
-        unmatched = list(range(len(dets)))
-        matched   = set()
+    def update(self, dets: list[PredDetection], kalman_states: dict[int, tuple[float, float]]) -> list[Track]:
+        seen_ids: set[int] = set()
 
-        for trk in self.tracks:
-            if not unmatched:
-                break
-            tx, ty   = trk.center
-            best_i   = None
-            best_d   = MATCH_DIST
-            for i in unmatched:
-                d  = dets[i]
-                if d.cls_id != trk.cls_id:
-                    continue
-                cx = 0.5 * (d.x1 + d.x2)
-                cy = 0.5 * (d.y1 + d.y2)
-                dist = math.hypot(cx - tx, cy - ty)
-                if dist < best_d:
-                    best_d, best_i = dist, i
-            if best_i is not None:
-                trk.update(dets[best_i])
-                matched.add(id(trk))
-                unmatched.remove(best_i)
+        for d in dets:
+            tid = d.track_id
+            if tid < 0:
+                continue
+            seen_ids.add(tid)
+            vx, vy = kalman_states.get(tid, (0.0, 0.0))
+            if tid in self.tracks:
+                self.tracks[tid].update(d, vx, vy)
+            else:
+                self.tracks[tid] = Track(tid, d)
+                self.tracks[tid].kalman_vx = vx
+                self.tracks[tid].kalman_vy = vy
 
-        for trk in self.tracks:
-            if id(trk) not in matched:
-                trk.mark_missed()
+        for tid in list(self.tracks):
+            if tid not in seen_ids:
+                self.tracks[tid].mark_missed()
+                if self.tracks[tid].missed > 10:
+                    del self.tracks[tid]
 
-        for i in unmatched:
-            self.tracks.append(Track(dets[i]))
-
-        self.tracks = [t for t in self.tracks if t.missed <= MAX_MISSED]
-        return self.tracks
+        return list(self.tracks.values())
 
 
 def estimate_distance(det: PredDetection, frame_w: int, fov_deg: float) -> float:
@@ -263,6 +275,164 @@ def draw_tracks(frame: np.ndarray, tracks: list[Track]) -> np.ndarray:
     return out
 
 
+# ── BEV rendering ────────────────────────────────────────────────────────────
+
+BEV_SIZE      = 500
+BEV_RANGE_FWD = 60.0   # meters forward
+BEV_RANGE_SIDE = 30.0  # meters left/right
+
+
+def _image_to_ground(
+    u: float, v: float,
+    frame_w: int, frame_h: int, fov_deg: float,
+    cam_height: float = 1.3,
+) -> tuple[float, float] | None:
+    """Project an image pixel to ground plane (fwd, left) using pinhole + flat ground."""
+    f_px = frame_w / (2.0 * math.tan(math.radians(fov_deg / 2.0)))
+    cx, cy = frame_w / 2.0, frame_h / 2.0
+
+    dx = u - cx
+    dy = v - cy
+
+    # Ray in camera frame (camera points forward, y-down, z-forward)
+    ray_x = dx / f_px
+    ray_y = dy / f_px
+    ray_z = 1.0
+
+    # Pitch ~8 deg down
+    pitch = math.radians(8.0)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    ry = ray_y * cp - ray_z * sp
+    rz = ray_y * sp + ray_z * cp
+
+    if ry >= -0.01:
+        return None
+
+    t = cam_height / (-ry)
+    fwd_m = t * rz
+    left_m = t * (-ray_x)
+
+    if fwd_m < 0.5 or fwd_m > BEV_RANGE_FWD:
+        return None
+    return fwd_m, left_m
+
+
+def _ground_to_bev(fwd: float, left: float) -> tuple[int, int]:
+    bx = int((left / BEV_RANGE_SIDE * 0.5 + 0.5) * BEV_SIZE)
+    by = int((1.0 - fwd / BEV_RANGE_FWD) * BEV_SIZE)
+    return bx, by
+
+
+def draw_bev(tracks: list, frame_h: int, frame_w: int, fov_deg: float) -> np.ndarray:
+    """Render a bird's-eye view with tracked objects and their predicted trajectories."""
+    img = np.full((BEV_SIZE, BEV_SIZE, 3), 30, dtype=np.uint8)
+
+    # Grid lines
+    for fwd_m in range(5, int(BEV_RANGE_FWD) + 1, 5):
+        by = int((1.0 - fwd_m / BEV_RANGE_FWD) * BEV_SIZE)
+        if 0 <= by < BEV_SIZE:
+            cv2.line(img, (0, by), (BEV_SIZE, by), (50, 48, 45), 1)
+            cv2.putText(img, f"{fwd_m}m", (4, max(12, by - 3)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.30, (120, 120, 120), 1, cv2.LINE_AA)
+    for side_m in range(-int(BEV_RANGE_SIDE), int(BEV_RANGE_SIDE) + 1, 5):
+        bx = int((side_m / BEV_RANGE_SIDE * 0.5 + 0.5) * BEV_SIZE)
+        if 0 <= bx < BEV_SIZE:
+            cv2.line(img, (bx, 0), (bx, BEV_SIZE), (50, 48, 45), 1)
+
+    # Ego triangle at bottom center
+    ex, ey = BEV_SIZE // 2, BEV_SIZE - 8
+    cv2.fillPoly(img, [np.array([[ex, ey - 14], [ex - 7, ey], [ex + 7, ey]])], (255, 255, 255))
+
+    # Title
+    cv2.putText(img, "Bird's Eye View", (BEV_SIZE // 2 - 60, 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
+
+    for trk in tracks:
+        if trk.missed > 0:
+            continue
+        color = CLASS_COLORS.get(trk.cls_id, (180, 180, 180))
+        d = trk.last
+
+        # Project detection foot point to ground
+        foot_u = 0.5 * (d.x1 + d.x2)
+        foot_v = float(d.y2)
+        gnd = _image_to_ground(foot_u, foot_v, frame_w, frame_h, fov_deg)
+        if gnd is None:
+            continue
+
+        fwd, left = gnd
+        bx, by = _ground_to_bev(fwd, left)
+        if not (0 <= bx < BEV_SIZE and 0 <= by < BEV_SIZE):
+            continue
+
+        # Draw object dot
+        cv2.circle(img, (bx, by), 8, color, -1, cv2.LINE_AA)
+        cv2.circle(img, (bx, by), 9, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Label
+        dist_txt = f"{trk.dist_m:.0f}m" if trk.dist_m > 0 else ""
+        label = f"#{trk.id} {d.name[:5]} {dist_txt}"
+        cv2.putText(img, label, (bx + 10, by + 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.32, color, 1, cv2.LINE_AA)
+
+        # Trail on BEV — project each history point to ground
+        pts = list(trk.history)
+        half_h = 0.5 * (d.y2 - d.y1)
+        bev_trail_pts = []
+        for px, py in pts:
+            g = _image_to_ground(px, py + half_h, frame_w, frame_h, fov_deg)
+            if g is not None:
+                bev_trail_pts.append(_ground_to_bev(g[0], g[1]))
+        for k, pt in enumerate(bev_trail_pts):
+            alpha = (k + 1) / max(1, len(bev_trail_pts))
+            c = tuple(int(v * alpha * 0.7) for v in color)
+            cv2.circle(img, pt, 2, c, -1, cv2.LINE_AA)
+
+        # Predicted trajectory on BEV — extrapolate in ground coordinates
+        if len(bev_trail_pts) >= 4:
+            # Compute ground-space velocity from last few BEV trail positions
+            recent = bev_trail_pts[-min(8, len(bev_trail_pts)):]
+            n_r = len(recent)
+            gvx = (recent[-1][0] - recent[0][0]) / n_r
+            gvy = (recent[-1][1] - recent[0][1]) / n_r
+
+            bev_future = []
+            last_bx, last_by = recent[-1]
+            for i in range(1, PRED_FRAMES + 1):
+                fx = int(last_bx + gvx * i)
+                fy = int(last_by + gvy * i)
+                if 0 <= fx < BEV_SIZE and 0 <= fy < BEV_SIZE:
+                    bev_future.append((fx, fy))
+                else:
+                    break
+
+            for k in range(0, len(bev_future) - 1, 2):
+                alpha = 1.0 - k / max(1, len(bev_future))
+                c = tuple(int(v * alpha) for v in color)
+                cv2.line(img, bev_future[k], bev_future[k + 1], c, 2, cv2.LINE_AA)
+
+            if len(bev_future) >= 4:
+                cv2.arrowedLine(img, bev_future[-4], bev_future[-1],
+                                color, 2, cv2.LINE_AA, tipLength=0.5)
+
+    return img
+
+
+def _extract_kalman_velocities(model: YOLO) -> dict[int, tuple[float, float]]:
+    """Pull Kalman velocity (vx, vy) from the internal BoT-SORT/ByteTrack state."""
+    states: dict[int, tuple[float, float]] = {}
+    try:
+        for trk_inst in model.predictor.trackers:
+            for strack in trk_inst.tracked_stracks:
+                # mean[4]=vx, mean[5]=vy for both XYAH and XYWH Kalman filters
+                vx = float(strack.mean[4])
+                vy = float(strack.mean[5])
+                states[strack.track_id] = (vx, vy)
+    except (AttributeError, IndexError):
+        pass
+    return states
+
+
 def run_loop(
     args: argparse.Namespace,
     model: YOLO,
@@ -286,22 +456,53 @@ def run_loop(
 
             h, w = frame.shape[:2]
 
-            # Run YOLO, keep only batting-cage classes
-            dets = infer_yolo_detections(model, frame,
-                                         imgsz=args.imgsz,
-                                         conf=args.conf,
-                                         iou=args.iou)
-            dets = [d for d in dets if d.cls_id in BATTING_CLASSES]
+            # Run YOLO with built-in BoT-SORT tracker
+            track_kwargs = dict(
+                imgsz=args.imgsz, conf=args.conf, iou=args.iou,
+                persist=True, verbose=False,
+            )
+            if args.classes:
+                track_kwargs["classes"] = args.classes
+            results = model.track(frame, **track_kwargs)
+            result = results[0]
+            names = result.names or {}
+
+            dets: list[PredDetection] = []
+            if result.boxes is not None and len(result.boxes) > 0:
+                boxes = result.boxes
+                ids = boxes.id
+                for i in range(len(boxes)):
+                    x1, y1, x2, y2 = [int(v) for v in boxes.xyxy[i].cpu().numpy()]
+                    cid = int(boxes.cls[i].cpu().item())
+                    conf = float(boxes.conf[i].cpu().item())
+                    tid = int(ids[i].cpu().item()) if ids is not None else -1
+                    dets.append(PredDetection(
+                        cls_id=cid, conf=conf,
+                        x1=x1, y1=y1, x2=x2, y2=y2,
+                        name=str(names.get(cid, cid)),
+                        track_id=tid,
+                    ))
 
             # Monocular distance for each detection
             for d in dets:
                 d.depth_m = estimate_distance(d, w, args.fov)
 
-            # Update tracker
-            tracks = tracker.update(dets)
+            # Extract Kalman velocities from the internal tracker
+            kalman_states = _extract_kalman_velocities(model)
 
-            # Draw
-            vis = draw_tracks(frame, tracks)
+            # Update our tracker wrapper
+            tracks = tracker.update(dets, kalman_states)
+
+            # Draw camera view
+            cam_vis = draw_tracks(frame, tracks)
+
+            # Build BEV if requested
+            if args.bev:
+                bev_img = draw_bev(tracks, h, w, args.fov)
+                bev_resized = cv2.resize(bev_img, (h, h))
+                vis = np.hstack([cam_vis, bev_resized])
+            else:
+                vis = cam_vis
 
             # FPS overlay
             now     = time.time()
@@ -312,12 +513,13 @@ def run_loop(
                         (8, 24), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, (255, 255, 255), 2, cv2.LINE_AA)
 
+            out_w, out_h = vis.shape[1], vis.shape[0]
             if writer is None and args.out:
                 out_p = Path(args.out).expanduser().resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 fourcc = cv2.VideoWriter_fourcc(*"mp4v")
                 out_fps = args.fps if args.fps > 0 else (cap.get(cv2.CAP_PROP_FPS) or 30.0)
-                writer = cv2.VideoWriter(str(out_p.with_suffix(".tmp.mp4")), fourcc, out_fps, (w, h))
+                writer = cv2.VideoWriter(str(out_p.with_suffix(".tmp.mp4")), fourcc, out_fps, (out_w, out_h))
             if writer:
                 writer.write(vis)
 
@@ -365,6 +567,10 @@ def main() -> int:
     ap.add_argument("--out",    type=Path, default=None)
     ap.add_argument("--fps",    type=float, default=0.0)
     ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--bev", action="store_true",
+                    help="Show side-by-side bird's-eye view.")
+    ap.add_argument("--classes", type=int, nargs="+", default=[0, 2],
+                    help="COCO class IDs to detect (default: 0=person, 2=car).")
     args = ap.parse_args()
 
     model_path = args.model.expanduser().resolve()
